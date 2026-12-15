@@ -12,6 +12,7 @@ CMAKE_TYPE="Debug"
 QEMU_FLAGS=()
 TRACE=OFF
 TESTS=OFF
+TEST_COMMAND=
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -19,6 +20,25 @@ while [[ $# -gt 0 ]]; do
         --debug)    BUILD_TYPE="debug";   CMAKE_TYPE="Debug" ;;
         --trace)    TRACE=ON ;;
         --tests)    TESTS=ON ;;
+        test)
+            TESTS=ON
+            TEST_COMMAND=test
+            if [[ $# -gt 1 && "$2" == list ]]; then
+                TEST_COMMAND="test list"
+                shift
+            fi
+            if [[ $# -gt 1 && "$2" != --* ]]; then
+                if [[ "$2" != *[![:space:]]* ]]; then
+                    echo "test selector must not be empty" >&2
+                    exit 1
+                fi
+                if [[ "$TEST_COMMAND" == test ]]; then
+                    TEST_COMMAND="test run"
+                fi
+                TEST_COMMAND+=" $2"
+                shift
+            fi
+            ;;
         # wait for a debugger to attach on port 1234
         --gdb)      QEMU_FLAGS+=(-s -S) ;;
         # log every interrupt/exception the CPU services to qemu.log
@@ -58,7 +78,7 @@ if ! grep -q "^CMAKE_BUILD_TYPE:STRING=${CMAKE_TYPE}\$" "$BUILD_DIR/CMakeCache.t
 fi
 
 echo "==> building $BUILD_TYPE ($BUILD_DIR)"
-cmake --build "$BUILD_DIR" --target iso
+TWOKERNEL_TEST_COMMAND="$TEST_COMMAND" cmake --build "$BUILD_DIR" --target iso
 
 if [[ "$TRACE" == ON ]]; then
     if ! command -v python3 >/dev/null 2>&1; then
@@ -87,7 +107,7 @@ qemu-system-x86_64 \
     ${QEMU_FLAGS[@]+"${QEMU_FLAGS[@]}"} || qemu_status=$?
 
 if [[ "$TESTS" == ON ]]; then
-    # A passing guest writes 0x10 to isa-debug-exit, reported by QEMU as 33.
+    # A successful test run or listing exits QEMU with status 33.
     if [[ "$qemu_status" -eq 33 ]]; then
         exit 0
     fi

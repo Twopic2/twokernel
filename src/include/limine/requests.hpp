@@ -9,6 +9,13 @@ namespace Limine {
     extern volatile limine_framebuffer_request framebuffer_request;
     void base_revision_check();
 
+    [[gnu::used, gnu::section(".limine_requests")]]
+    inline volatile limine_executable_cmdline_request executable_cmdline {
+        .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID,
+        .revision = 0,
+        .response = nullptr
+    };
+
     namespace Memmap {
         inline constexpr std::uint64_t usable             = LIMINE_MEMMAP_USABLE;
         inline constexpr std::uint64_t reserved           = LIMINE_MEMMAP_RESERVED;                                                     

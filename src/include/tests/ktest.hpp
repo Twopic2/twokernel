@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <string_view>
 #include <util/kernel_logger.hpp>
 
 /*
@@ -13,8 +15,8 @@
 
     - Cases self-register through global ctors, so they exist after
       CxxRuntime::run_global_ctors() and before any KTest::run() call.
-    - KTest::run("[pmm]") runs every case whose tag string contains the
-      filter; KTest::run() runs everything registered.
+    - KTest::run() runs everything registered. A selector can be a tag
+      such as "pmm" or "[pmm]", or a full test case name.
     - Passing assertions are silent (like Catch2); failures print the file,
       line and stringified expression, plus a summary per run.
     - REQUIRE aborts the current case with `return`, so it is only valid
@@ -57,23 +59,33 @@ namespace KTest {
     inline bool current_failed = false;
     inline bool header_printed = false;
 
-    inline bool contains(const char* haystack, const char* needle) {
-        if (needle == nullptr || *needle == '\0') {
+    inline bool matches(const TestCase& test, std::string_view selector) {
+        if (selector.empty() || selector == test.name) {
             return true;
         }
-        if (haystack == nullptr) {
+        if (test.tags == nullptr) {
             return false;
         }
-        for (; *haystack != '\0'; haystack++) {
-            const char* h = haystack;
-            const char* n = needle;
-            while (*h != '\0' && *n != '\0' && *h == *n) {
-                h++;
-                n++;
+
+        if (selector.starts_with('[') && selector.ends_with(']')) {
+            selector.remove_prefix(1);
+            selector.remove_suffix(1);
+        }
+
+        std::string_view tags {test.tags};
+        while (tags.starts_with('[')) {
+            std::size_t end = 1;
+            while (end < tags.size() && tags[end] != ']') {
+                ++end;
             }
-            if (*n == '\0') {
+            if (end == tags.size()) {
+                break;
+            }
+            const std::string_view tag {tags.data() + 1, end - 1};
+            if (tag == selector) {
                 return true;
             }
+            tags.remove_prefix(end + 1);
         }
         return false;
     }
@@ -117,31 +129,34 @@ namespace KTest {
         }
     };
 
-    inline void list(const char* tag_filter = nullptr) {
+    inline int list(const char* filter = nullptr) {
+        const std::string_view selector = filter ? filter : "";
         int count = 0;
         for (const TestCase* tc = first_test; tc != nullptr; tc = tc->next) {
-            if (!contains(tc->tags, tag_filter)) {
+            if (!matches(*tc, selector)) {
                 continue;
             }
             Util::klog("%s %s\n", tc->tags, tc->name);
             ++count;
         }
         Util::klog("%d matching test cases\n", count);
+        return count;
     }
 
-    inline void run(const char* tag_filter = nullptr, bool verbose = false) {
+    inline bool run(const char* filter = nullptr, bool verbose = false) {
         assert_passed = 0;
         assert_failed = 0;
 
         int cases_passed = 0;
         int cases_failed = 0;
 
-        if (tag_filter != nullptr) {
-            Util::klog("Filters: %s\n", tag_filter);
+        const std::string_view selector = filter ? filter : "";
+        if (!selector.empty()) {
+            Util::klog("Filters: %s\n", filter);
         }
 
         for (TestCase* tc = first_test; tc != nullptr; tc = tc->next) {
-            if (tag_filter != nullptr && !contains(tc->tags, tag_filter)) {
+            if (!matches(*tc, selector)) {
                 continue;
             }
 
@@ -179,6 +194,7 @@ namespace KTest {
             Util::klog("assertions: %d | %d passed | %d failed\n",
                        assert_passed + assert_failed, assert_passed, assert_failed);
         }
+        return cases_passed != 0 && cases_failed == 0;
     }
 }
 

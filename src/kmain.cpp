@@ -17,6 +17,7 @@
 #include <drivers/framebuffer.hpp>
 #include <arch/x86-64/arch/cpu.hpp>
 #include <arch/x86-64/arch.hpp>
+#include <string_view>
 #include "util/ansi.hpp"
 #include "stats/trace.hpp"
 
@@ -30,15 +31,37 @@ using Util::InitStatus;
 
 #ifdef TWOKERNEL_RUN_TESTS
 namespace {
+    bool run_test_command() {
+        const auto* response = Limine::executable_cmdline.response;
+        const std::string_view command = response && response->cmdline ? response->cmdline : "";
+        if (command.empty() || command == "test") {
+            return KTest::run(nullptr, true);
+        }
+        if (command == "test list") {
+            return KTest::list() != 0;
+        }
+        constexpr std::string_view list_prefix = "test list ";
+        if (command.size() > list_prefix.size() && command.starts_with(list_prefix)) {
+            return KTest::list(command.data() + list_prefix.size()) != 0;
+        }
+
+        constexpr std::string_view run_prefix = "test run ";
+        if (command.size() > run_prefix.size() && command.starts_with(run_prefix)) {
+            return KTest::run(command.data() + run_prefix.size(), true);
+        }
+
+        Util::klog("Unknown kernel test command: %s\n", command.data());
+        return false;
+    }
+
     [[noreturn]] void run_kernel_tests() {
         // Scheduler cases drive their own ticks and may briefly enable interrupts.
         Cpu::cli();
         x86::IO::outb(x86::System::Irq::Pic::MASTER_DATA, 0xff);
         x86::IO::outb(x86::System::Irq::Pic::SLAVE_DATA, 0xff);
-        KTest::run(nullptr, true);
 
         // QEMU's debug-exit device turns these values into exit statuses 33 and 35.
-        const unsigned result = KTest::first_test && !KTest::assert_failed ? 0x10 : 0x11;
+        const unsigned result = run_test_command() ? 0x10 : 0x11;
         asm volatile("outl %0, %1" :: "a"(result), "Nd"(static_cast<std::uint16_t>(0xf4)));
         for (;;) asm volatile("cli; hlt");
     }
@@ -50,15 +73,11 @@ extern "C" void kmain() {
     Util::klog_init(InitStatus::Starting, "boot", "TwoKernel; checking Limine base revision");
     // Ensures the proper base revision (see spec).
     Limine::base_revision_check();
-    Util::klog_init(InitStatus::Ready, "boot", "Limine base revision supported");
 
     Memory::Pmm::init_pmm();
     Memory::Vmm::init();
 
-    Util::klog_init(InitStatus::Starting, "runtime", "running global C++ constructors");
     CxxRuntime::run_global_ctors();
-    Util::klog_init(InitStatus::Ready, "runtime", "global C++ constructors complete");
-    Util::klog_init(InitStatus::Ready, "scheduler", "kernel process and idle thread constructed");
 
     Util::klog_init(InitStatus::Starting, "framebuffer", "initializing framebuffer terminal");
     if (Limine::framebuffer_request.response == NULL
@@ -71,10 +90,6 @@ extern "C" void kmain() {
     
     Drivers::FbTty fbtty(framebuffer);
     fbtty.fb_init();
-    if (!fbtty.ft_ctx) {
-        Util::klog_init(InitStatus::Failed, "framebuffer", "Flanterm initialization failed");
-        Util::klog_panic("cannot start framebuffer terminal\n");
-    }
     Drivers::g_tty = &fbtty;
     Util::klog_replay_boot();
     Util::klog_init(InitStatus::Ready, "framebuffer", "%llux%llu, %u bpp; early log replayed",

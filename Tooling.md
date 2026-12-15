@@ -25,6 +25,8 @@ builds the ISO, and boots it in QEMU with 256 MiB of RAM.
 | `--intlog` | Write QEMU interrupt and exception diagnostics to `qemu.log`. |
 | `--trace` | Enable kernel trace capture and convert it when QEMU exits. |
 | `--tests` | Boot all registered kernel tests in headless QEMU. |
+| `test [selector]` | Run all kernel tests or select a tag or case name. |
+| `test list [selector]` | Print the registered kernel test names and tags. |
 
 Options can be combined, for example `./run.sh --debug --gdb --trace`.
 
@@ -43,26 +45,27 @@ Build artifacts stay under `build/<preset>/`.
 ### Kernel tests
 
 ```sh
-./run.sh --tests
-./run.sh --release --tests
+./run.sh test
+./run.sh test elf
+./run.sh --release test scheduler
+./run.sh test "elf_load ignores non-LOAD segments"
+./run.sh test list
+./run.sh test list elf
 ```
 
 The test build is kept under `build/<preset>-tests/`. The runner in
 [src/kmain.cpp](src/kmain.cpp) calls [KTest](src/include/tests/ktest.hpp) after
-subsystem initialization. Every registered case runs, including VMA, user stack,
-and ELF tests. Results appear in the terminal, and the command returns a
-nonzero status if the suite fails.
-
-Available tags are `[pmm]`, `[vmm]`, `[vma]`, `[userstack]`, `[exec]`, `[heap]`,
-`[scheduler]`, `[deque]`, `[irq]`, `[ringbuffer]`, `[keyboard]`, `[elf]`, `[syscall]`,
-`[spinlock]`, `[sync]`, `[mutex]`, and `[rwlock]`.
+subsystem initialization. `./run.sh --tests` also runs every case. Select by tag
+with `elf` or `'[elf]'`, or quote the full case name to run one test. Names and
+tags are case-sensitive. Results appear on serial output. A failed case or an
+unmatched selector returns a nonzero exit status.
 
 Add new cases with `TEST_CASE`, `CHECK`, and `REQUIRE`. Add each new test source to
 `KERNEL_SOURCES` in [CMakeLists.txt](CMakeLists.txt) so its cases are registered.
 Cases register automatically, so adding a `TEST_CASE` to an existing source file
-includes it in the next run. The `[userstack]` cases cover stack creation and
-mapping. The `[exec]` cases call the real `elf_load()` and check the resulting
-mappings in the kernel.
+includes it in the next run and listing. The `[userstack]` cases cover stack
+creation and mapping. The `[exec]` cases call the real `elf_load()` and check the
+resulting mappings in the kernel.
 
 ### Userspace tests
 

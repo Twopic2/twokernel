@@ -267,7 +267,11 @@ add_custom_target(iso
 
     COMMAND ${CMAKE_COMMAND} -E copy ${USER_INIT_ELF} ${ISO_ROOT}/boot/user_init.elf
 
-    COMMAND ${CMAKE_COMMAND} -E copy ${LIMINE_CONF} ${ISO_ROOT}/boot/limine/limine.conf
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT_CONFIG=${LIMINE_CONF}"
+        "-DOUTPUT_CONFIG=${ISO_ROOT}/boot/limine/limine.conf"
+        "-DRUN_TESTS=${TWOKERNEL_RUN_TESTS}"
+        -P ${CMAKE_SOURCE_DIR}/tools/write_limine_config.cmake
 
     COMMAND ${CMAKE_COMMAND} -E copy
         ${LIMINE_BIN_DIR}/limine-bios.sys
@@ -288,4 +292,5 @@ add_custom_target(iso
     COMMAND ${CMAKE_BINARY_DIR}/limine bios-install ${ISO_OUT}
 
     COMMENT "Building twokernel.iso"
+    VERBATIM
 )
