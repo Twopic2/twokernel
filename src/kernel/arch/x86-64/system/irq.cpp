@@ -25,7 +25,6 @@ namespace x86::System::Irq {
         IO::outb(Pic::MASTER_DATA, Pic::ICW4_8086);
         IO::outb(Pic::SLAVE_DATA, Pic::ICW4_8086);
 
-        Util::klog("irq: PIC remapped (master=0x20, slave=0x28)\n");
     }
 
     void pic_disable() {
@@ -41,8 +40,6 @@ namespace x86::System::Irq {
     }
 
     void irq_mask(std::uint8_t irq_line) {
-        Util::klog("Masking Irq: %u\n", irq_line);
-
         std::uint16_t port {};
         std::uint8_t value {};
 

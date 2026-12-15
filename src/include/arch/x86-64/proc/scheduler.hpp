@@ -22,6 +22,8 @@ namespace x86::Proc::Scheduler {
         kstd::SingleDeque<Thread::ThreadBlock, &Thread::ThreadBlock::hook> ready_threads;
         Thread::ThreadBlock* curr_thread {};
         Thread::ThreadBlock* idle_thread {};
+        // The single CPU can still be returning on one exited kernel stack.
+        std::uint64_t retired_stack_pa {};
 
         void lock_scheduler();
         void unlock_scheduler(); 
@@ -37,26 +39,8 @@ namespace x86::Proc::Scheduler {
         void schedule();
         void reschedule(); 
 
-        // ! Use asserts for this
-        bool remove_dead_process_threads() {
-            auto proc = get_current_process();
-
-            for (auto& wait_thread : waiting_queue) {
-                if (wait_thread.m_process == proc) {
-                    waiting_queue.remove(&wait_thread);
-                }
-            }
-
-            for (auto& ready_thread: ready_threads) {
-                if (ready_thread.m_process == proc) {
-                    waiting_queue.remove(&ready_thread);
-                }
-            }    
-            
-            Schedule::schedule();
-
-            return true;
-        }
+        void remove_dead_process_threads(Process::ProcessBlock& process);
+        void reclaim_exited_stack();
 
         inline Process::ProcessBlock* get_current_process() {
             Util::IrqRAIGaurd irq_gaurd {};

@@ -5,7 +5,7 @@ There was some use of generative Ai being used to create the catch2-clone and se
 # Tooling
 
 Run these commands from the repository root. This guide covers building and
-running TwoKernel, kernel tests, QEMU/GDB debugging, and Perfetto profiling.
+running TwoKernel, kernel and userspace tests, QEMU/GDB debugging, and Perfetto profiling.
 
 ## Build and run
 
@@ -24,6 +24,7 @@ builds the ISO, and boots it in QEMU with 256 MiB of RAM.
 | `--gdb` | Start QEMU paused with its GDB server on port 1234. |
 | `--intlog` | Write QEMU interrupt and exception diagnostics to `qemu.log`. |
 | `--trace` | Enable kernel trace capture and convert it when QEMU exits. |
+| `--tests` | Boot all registered kernel tests in headless QEMU. |
 
 Options can be combined, for example `./run.sh --debug --gdb --trace`.
 
@@ -37,69 +38,39 @@ cmake --build build/general-debug-build --target iso
 Use the `general-release-build` preset and matching build directory for Release.
 Build artifacts stay under `build/<preset>/`.
 
-The ISO also includes `user_init.elf`, built from [src/user](src/user). Its
-`_start` calls a minimal `main` and exits with status 0. Running it requires
-the user memory and ELF loading startup path; `kmain` does not launch it yet.
-
 ## Testing
 
 ### Kernel tests
 
-Kernel suites live in [src/kernel/tests](src/kernel/tests) and use the
-[KTest harness](src/include/tests/ktest.hpp). Select a suite through calls in
-[src/kmain.cpp](src/kmain.cpp), where examples are currently commented out:
-
-```cpp
-KTest::list();                 // List registered tests.
-KTest::run("[deque]");         // Run tests matching this tag.
-KTest::run("[deque]", true);   // Print each test's result as well.
+```sh
+./run.sh --tests
+./run.sh --release --tests
 ```
 
-Place calls after global constructors and framebuffer logging are initialized,
-and after any subsystem the selected suite needs. Then rebuild and boot with
-`./run.sh`. Results appear on the kernel's framebuffer terminal.
+The test build is kept under `build/<preset>-tests/`. The runner in
+[src/kmain.cpp](src/kmain.cpp) calls [KTest](src/include/tests/ktest.hpp) after
+subsystem initialization. Every registered case runs, including VMA, user stack,
+and ELF tests. Results appear in the terminal, and the command returns a
+nonzero status if the suite fails.
 
-Available tags are `[pmm]`, `[vmm]`, `[heap]`, `[scheduler]`, `[deque]`, `[irq]`,
-`[ringbuffer]`, `[keyboard]`, `[elf]`, `[syscall]`, and `[spinlock]`.
+Available tags are `[pmm]`, `[vmm]`, `[vma]`, `[userstack]`, `[exec]`, `[heap]`,
+`[scheduler]`, `[deque]`, `[irq]`, `[ringbuffer]`, `[keyboard]`, `[elf]`, `[syscall]`,
+`[spinlock]`, `[sync]`, `[mutex]`, and `[rwlock]`.
 
 Add new cases with `TEST_CASE`, `CHECK`, and `REQUIRE`. Add each new test source to
 `KERNEL_SOURCES` in [CMakeLists.txt](CMakeLists.txt) so its cases are registered.
+Cases register automatically, so adding a `TEST_CASE` to an existing source file
+includes it in the next run. The `[userstack]` cases cover stack creation and
+mapping. The `[exec]` cases call the real `elf_load()` and check the resulting
+mappings in the kernel.
 
-## Debugging
+### Userspace tests
 
-### GDB with QEMU
-
-Start a Debug build with QEMU waiting for a debugger:
-
-```sh
-./run.sh --gdb
-```
-
-In a second terminal at the repository root:
-
-```sh
-gdb build/general-debug-build/twokernel.elf
-```
-
-Then connect, set a breakpoint, and resume boot:
-
-```gdb
-target remote localhost:1234
-break kmain
-continue
-```
-
-The ELF supplies symbols and source information; QEMU runs the kernel from the
-ISO. Useful commands after stopping include:
-
-```gdb
-bt
-info registers
-x/10i $rip
-break Memory::Pmm::alloc
-watch Memory::Pmm::g_ref_alloc
-continue
-```
+[src/user/entry.c](src/user/entry.c) uses the harness in
+[src/user/utest.h](src/user/utest.h) to exercise userspace syscalls. CMake builds
+`user_init.elf`, and the ISO packages it as a Limine module. The current `kmain`
+does not load that module; executing these tests requires the ELF loading and
+userspace process startup path. Building the ISO alone does not run them.
 
 ### Interrupt and exception logs
 

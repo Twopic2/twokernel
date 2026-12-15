@@ -3,11 +3,11 @@
 #include "arch/x86-64/proc/scheduler.hpp"
 #include "drivers/pit.hpp"
 #include "util/kernel_logger.hpp"
-#include "util/ansi.hpp"
 #include "arch/x86-64/system/irq.hpp"
 
 namespace x86::Dev::Timer {
     void isr_timer(ArchIrq::IrqFrame* frame) {
+        Proc::Scheduler::g_scheduler.reclaim_exited_stack();
         Drivers::Pit::increase_tick();
         Drivers::Pit::increase_time();
       
@@ -17,7 +17,7 @@ namespace x86::Dev::Timer {
     }
 
     void timer_init() {
-        Util::klog("%s%s[init] timer: initializing PIT%s\n", BOLD, RED, RESET);
+        Util::klog_init(Util::InitStatus::Starting, "timer", "programming PIT channel 0");
 
         Drivers::Pit::init_pit(Drivers::Pit::CHANNEL0_CMD,
         Drivers::Pit::ACCESSLH, Drivers::Pit::MODE3);
@@ -25,7 +25,8 @@ namespace x86::Dev::Timer {
         Drivers::Pit::reset_tick();
         System::Irq::irq_unmask(0);
 
-        Util::klog("timer: IRQ0 unmasked\n");
+        Util::klog_init(Util::InitStatus::Ready, "timer", "PIT at %u Hz; IRQ0 unmasked",
+                       static_cast<unsigned>(Drivers::Pit::FREQUENCY));
     }
 
     void sleep(std::uint64_t milli) {

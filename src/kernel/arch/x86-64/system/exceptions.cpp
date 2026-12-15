@@ -48,11 +48,13 @@ namespace x86::System::Idt {
     void x86_security_exception_handler(ArchIrq::IrqFrame* frame) { halt_on_exception("security exception (#SX)", frame); }
 
     void x86_gp_fault_handler(ArchIrq::IrqFrame* frame) {
-        auto thread = Proc::Scheduler::g_scheduler.get_current_thread();
+        Cpu::cli();
+        auto& scheduler = Proc::Scheduler::g_scheduler;
+        auto thread = scheduler.get_current_thread();
         if (thread->m_process->is_user && (frame->cs & 3) == 3) {
             Util::klog("killing user process");
             thread->m_process->exit(-1);
-            Proc::Scheduler::g_scheduler.schedule();
+            *frame = scheduler.curr_thread->registers;
             return;
         } 
 

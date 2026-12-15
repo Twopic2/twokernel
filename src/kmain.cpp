@@ -3,7 +3,9 @@
 #include "exe/elf_loader.hpp"
 #include "arch/x86-64/dev/timer.hpp"
 #include "arch/x86-64/dev/keyboard.hpp"
+#include "arch/x86-64/arch/io.hpp"
 #include "arch/x86-64/proc/scheduler.hpp"
+#include "arch/x86-64/system/irq.hpp"
 #include "tests/ktest.hpp"
 #include "memory/pmm.hpp"
 #include "memory/vmm.hpp"
@@ -23,38 +25,71 @@ extern "C" {
 #include <flanterm_backends/fb.h>
 }
 
+using namespace x86::Proc;
+using Util::InitStatus;
+
+#ifdef TWOKERNEL_RUN_TESTS
+namespace {
+    [[noreturn]] void run_kernel_tests() {
+        // Scheduler cases drive their own ticks and may briefly enable interrupts.
+        Cpu::cli();
+        x86::IO::outb(x86::System::Irq::Pic::MASTER_DATA, 0xff);
+        x86::IO::outb(x86::System::Irq::Pic::SLAVE_DATA, 0xff);
+        KTest::run(nullptr, true);
+
+        // QEMU's debug-exit device turns these values into exit statuses 33 and 35.
+        const unsigned result = KTest::first_test && !KTest::assert_failed ? 0x10 : 0x11;
+        asm volatile("outl %0, %1" :: "a"(result), "Nd"(static_cast<std::uint16_t>(0xf4)));
+        for (;;) asm volatile("cli; hlt");
+    }
+}
+#endif
+
 extern "C" void kmain() {
+    Util::init_logger();
+    Util::klog_init(InitStatus::Starting, "boot", "TwoKernel; checking Limine base revision");
     // Ensures the proper base revision (see spec).
     Limine::base_revision_check();
+    Util::klog_init(InitStatus::Ready, "boot", "Limine base revision supported");
 
     Memory::Pmm::init_pmm();
     Memory::Vmm::init();
 
+    Util::klog_init(InitStatus::Starting, "runtime", "running global C++ constructors");
     CxxRuntime::run_global_ctors();
+    Util::klog_init(InitStatus::Ready, "runtime", "global C++ constructors complete");
+    Util::klog_init(InitStatus::Ready, "scheduler", "kernel process and idle thread constructed");
 
+    Util::klog_init(InitStatus::Starting, "framebuffer", "initializing framebuffer terminal");
     if (Limine::framebuffer_request.response == NULL
      || Limine::framebuffer_request.response->framebuffer_count < 1) {
-        CxxRuntime::hcf();
+        Util::klog_init(InitStatus::Failed, "framebuffer", "bootloader supplied no framebuffer");
+        Util::klog_panic("cannot start framebuffer terminal\n");
     }
 
     limine_framebuffer *framebuffer = Limine::framebuffer_request.response->framebuffers[0];
     
     Drivers::FbTty fbtty(framebuffer);
     fbtty.fb_init();
+    if (!fbtty.ft_ctx) {
+        Util::klog_init(InitStatus::Failed, "framebuffer", "Flanterm initialization failed");
+        Util::klog_panic("cannot start framebuffer terminal\n");
+    }
     Drivers::g_tty = &fbtty;
-
-    Util::klog("Started Kernel\n");
+    Util::klog_replay_boot();
+    Util::klog_init(InitStatus::Ready, "framebuffer", "%llux%llu, %u bpp; early log replayed",
+                   static_cast<unsigned long long>(framebuffer->width),
+                   static_cast<unsigned long long>(framebuffer->height),
+                   static_cast<unsigned>(framebuffer->bpp));
 
     auto first_init = x86::inital_init();
     
     if (first_init) {
         x86::exception_load();
+    } else {
+        Util::klog_init(InitStatus::Failed, "arch", "initial x86-64 setup failed");
+        Util::klog_panic("cannot initialize x86-64 architecture\n");
     }
-
-   // KTest::run("[pmm]");
-    //KTest::run("[vmm]");
-
-//    KTest::run("[scheduler]");
 
     x86::Dev::Timer::timer_init();
 
@@ -63,24 +98,25 @@ extern "C" void kmain() {
     Cpu::init_cpu();
     Cpu::init_syscall();
 
+#ifdef TWOKERNEL_RUN_TESTS
+    run_kernel_tests();
+#endif
 
-//    KTest::run("[deque]");
-
-    //KTest::run("[keyboard]");
-    //KTest::run("[irq]");
-    //KTest::run("[spinlock]");
-    //KTest::run("[ringbuffer]");
-
-    // KTest::run("[elf]"); 
-
-  /*   
-    auto init_proc = x86::Proc::Process::ProcessBlock("init", true);
-    auto* user_thread = x86::Proc::Thread::ThreadBlock {"init_thread", &init_proc, }; */
-
+    Util::klog_init(InitStatus::Starting, "init", "creating initial process and thread");
+    auto init_proc = Process::ProcessBlock("init", true);
+    auto user_thread = Thread::ThreadBlock {"init_thread", &init_proc, NULL, NULL};
+    Util::klog_init(InitStatus::Ready, "init", "process and thread created");
 
     Cpu::cli();
-    Stats::Trace::start();
+    if (Stats::Trace::enabled()) {
+        Util::klog_init(InitStatus::Starting, "trace", "starting trace exporter");
+        Stats::Trace::start();
+        Util::klog_init(InitStatus::Ready, "trace", "exporter thread queued");
+    } else {
+        Util::klog_init(InitStatus::Skipped, "trace", "disabled; enable with --trace");
+    }
     Drivers::Terminal::start();
+    Util::klog_init(InitStatus::Ready, "boot", "initialization complete; enabling interrupts");
 
     for (;;) {
         asm volatile("sti; hlt" ::: "memory");

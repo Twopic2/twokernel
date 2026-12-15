@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "libc/string.hpp"
 #include "util/kernel_logger.hpp"
@@ -26,13 +27,7 @@ If we are using 4Kib pages then we will have: PML4, PDPR, PD, PT, while
 if we go for 2Mib Pages we have only PML4, PDPR, PD, and finally 1Gib pages would only use the PML4 and PDPR.
 */
 
-/* 
-    ! Page Directories and Tables
-    ? Page Table contains the information about a single page of memory, 
-    ? an entry in a page table represents the starting physical memory address for this page.
 
-    ? Page Directory an entry in a page directory can point to depending on the page size selecte
-*/
 namespace Memory::Vmm {
     // Credit to @RaidTheWeb inside vmm.hpp for the idea of Direct Map
     inline constexpr std::uint64_t PRESENT = (1 << 0); // Is the page currently in physical memory? Triggers pagefault when accessed if not set -> Useful for handling swapped out memory!
@@ -45,8 +40,7 @@ namespace Memory::Vmm {
     inline constexpr uint64_t OFFMASK = 0b111111111111;
 
     inline constexpr std::size_t PAGE_SIZE = 0x1000;
-
-    inline constexpr std::uint64_t USER_ADDR_END = 0x0000800000000000;
+    inline constexpr std::uint64_t USER_ADDR_END = 1ull << 47;
 
     // Direct Map way since its way easier 
     struct PageMap {
@@ -102,13 +96,14 @@ namespace Memory::Vmm {
         return PageDirectory{ .pml4 = pml4, .pml4_pa = pa };
     }
 
-    void free_pagemap(struct PageDirectory& space);
+    // Releases the inactive directory's private tables. Region owners release backing pages.
+    void free_pagemap(struct PageDirectory& page_directory);
     void free_table(PageMap& table, std::size_t level = 4);
 
     PageMap* get_next_level(struct PageMap& entry, std::size_t index, std::uint64_t flags, bool allocates);
 
-    void fill_kernel_entries(struct PageDirectory& vaddr);
-    void fill_user_entries(struct PageDirectory& vaddr);
+    void fill_kernel_entries(struct PageDirectory& page_directory);
+    void fill_user_entries(struct PageDirectory& page_directory);
 
     void reclaim_bootloader_ranges();
     void map_limine_kernel_addr(std::uint64_t start, std::uint64_t end, std::uint64_t flags);
@@ -116,9 +111,13 @@ namespace Memory::Vmm {
     /* PageMap no longer points to pa */
     void unmap(struct PageMap& pagemap, std::uint64_t va, std::size_t length);
 
-    std::uint64_t va_to_pa(struct PageDirectory& space, std::uint64_t va);
-    void process_fill_kernel_entries(struct PageDirectory& vaddr);
-    void process_fill_user_entires(struct PageDirectory& page_directory);
+    std::uint64_t va_to_pa(struct PageDirectory& page_directory, std::uint64_t va);
     
+    std::optional<std::uint64_t> user_va_to_pa(const PageDirectory& page_directory, std::uint64_t va);
+    std::optional<std::uint64_t> user_va_to_pa(void* va);
+    
+    void process_fill_kernel_entries(struct PageDirectory& page_directory);
+    void process_fill_user_entires(struct PageDirectory& page_directory);
+
     void init();
 }

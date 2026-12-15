@@ -24,7 +24,7 @@
 https://github.com/Qwinci/crescent/blob/main/src/exe/elf_loader.hpp */
 namespace Exe::Elf {
     struct LoadedElf {
-        std::uint64_t entry;
+        void (*entry)(void*);
         std::size_t base;
         std::size_t end;
         std::size_t phdrs_addr;
@@ -41,4 +41,10 @@ namespace Exe::Elf {
     bool elf_check_supported(const Elf64_Header& elf_hdr);
     
     std::expected<LoadedElf, ElfLoadError> elf_load(void* data, std::size_t size, x86::Proc::Process::ProcessBlock* process);
+
+    void load_user_program(const char* file, void* eip, void* esp);
+    void init_process(void* file_name);
+
+    void push_args();
+    
 }

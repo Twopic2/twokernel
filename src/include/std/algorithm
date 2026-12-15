@@ -1,0 +1,100 @@
+#pragma once
+
+#include <functional>
+#include <iterator>
+#include "single_deque.hpp"
+
+namespace kstd {
+    namespace detail {
+        template<typename RandomIt, typename Compare>
+        constexpr void sift_down(RandomIt first, std::iter_difference_t<RandomIt> root,
+                                 std::iter_difference_t<RandomIt> count, Compare& comp) {
+            while (root < count / 2) {
+                auto child = root * 2 + 1;
+                if (child + 1 < count && comp(first[child], first[child + 1])) {
+                    child++;
+                }
+                if (!comp(first[root], first[child])) {
+                    return;
+                }
+                std::iter_swap(first + root, first + child);
+                root = child;
+            }
+        }
+    }
+
+    template<typename RandomIt, typename Compare>
+    constexpr void sort(RandomIt first, RandomIt last, Compare comp) {
+        if (first == last) {
+            return;
+        }
+
+        auto count = last - first;
+        for (auto root = count / 2; root > 0; root--) {
+            detail::sift_down(first, root - 1, count, comp);
+        }
+        for (auto remaining = count; remaining > 1; remaining--) {
+            std::iter_swap(first, first + remaining - 1);
+            detail::sift_down(first, decltype(count) { 0 }, remaining - 1, comp);
+        }
+    }
+
+    template<typename RandomIt>
+    constexpr void sort(RandomIt first, RandomIt last) {
+        kstd::sort(first, last, std::less<> {});
+    }
+
+    template<typename T, SingleNode T::* Hook, typename Compare>
+    constexpr void sort(SingleDeque<T, Hook>& deque, Compare comp) {
+        if (!deque.head || deque.head == deque.tail) {
+            return;
+        }
+
+        for (std::size_t run_size = 1; ; run_size *= 2) {
+            auto left = deque.head;
+            deque.head = nullptr;
+            deque.tail = nullptr;
+            std::size_t merges = 0;
+
+            while (left) {
+                merges++;
+                auto right = left;
+                std::size_t left_size = 0;
+                while (left_size < run_size && right) {
+                    right = static_cast<T*>((right->*Hook).next);
+                    left_size++;
+                }
+                std::size_t right_size = run_size;
+
+                while (left_size || (right_size && right)) {
+                    T* value;
+                    if (!left_size) {
+                        value = right;
+                        right = static_cast<T*>((right->*Hook).next);
+                        right_size--;
+                    } else if (!right_size || !right || !comp(*right, *left)) {
+                        value = left;
+                        left = static_cast<T*>((left->*Hook).next);
+                        left_size--;
+                    } else {
+                        value = right;
+                        right = static_cast<T*>((right->*Hook).next);
+                        right_size--;
+                    }
+                    deque.push_tail(value);
+                }
+
+                left = right;
+            }
+
+            if (merges <= 1) {
+                return;
+            }
+        }
+    }
+
+    template<typename T, SingleNode T::* Hook>
+    constexpr void sort(SingleDeque<T, Hook>& deque) {
+        kstd::sort(deque, std::less<> {});
+    }
+}

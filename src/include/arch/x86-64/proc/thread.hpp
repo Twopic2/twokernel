@@ -9,27 +9,39 @@
 #include <optional>
 #include "stats/scheduler.hpp"
 
-/* 
-    * Credit: Brendan's Multi-tasking Tutorial wiki
- 
-    * Kernel thread stack size should be around 16 KiB
 
-    * User space thread stacks might be higher at around 1MiB
+/*  
+    * Note
+
+    * So my original plan was to have a 1mb stack sizes as mentioned in a guide 
+    * but that involved either allocating 1mb worth of pages which or demand paging them
+    * this design wasn't the best do we decided to use 128 kb for user memory
+
 */
 
 namespace x86::Proc::Process { struct ProcessBlock; }
 
+using namespace Stats::Scheduling;
+using namespace Memory::Vmm;
+
 namespace x86::Proc::Thread {
     inline constexpr std::uint64_t DEFAULT_SCHEDULE_TIME_MS = 6; 
     inline std::uint64_t g_total_tid {};
+    
     inline constexpr auto SET_RFLAGS = 0x202;
-    inline constexpr auto THREAD_KERNEL_SIZE = 4 * Memory::Vmm::PAGE_SIZE;
+    inline constexpr auto THREAD_KERNEL_SIZE = 4 * PAGE_SIZE;
+    
+    inline constexpr std::uint64_t USER_STACK_TOP = 0x7FFFFFFFF000;
+    inline constexpr std::uint64_t USER_STACK_SIZE = 128 * PAGE_SIZE;
+    inline constexpr std::uint64_t USER_STACK_BOTTOM = USER_STACK_TOP - USER_STACK_SIZE;
+
 
     enum class ThreadState : std::uint8_t {
         Ready,
         Running,
 		Blocked,
         Sleep,
+        Dead,
     };
 
     using FuncPtr = void (*)(void*);   
@@ -51,11 +63,9 @@ namespace x86::Proc::Thread {
 
         std::uint64_t userspace_time_ms = 0;
         std::uint64_t kernelspace_time_ms = 0;
-        Stats::Scheduling::ThreadStats profiling {};
+        ThreadStats profiling {};
 
-        // ? WHy is this here
-        std::uintptr_t kernel_pa;
-        std::optional<std::uintptr_t> user_stack_pa {}; 
+        std::optional<std::uintptr_t> user_address_top {};
 
         FuncPtr m_entry {};
 
@@ -70,8 +80,11 @@ namespace x86::Proc::Thread {
         void init_user_stack();
         void update_scheduled_time(std::uint64_t ms);
 
-        // Basically the create_kernel_task inside Brendan's Multi-taskng Tutorial
         ThreadBlock(std::string_view name, Process::ProcessBlock* process, FuncPtr entry, void* args);
-        ThreadBlock();
+        ~ThreadBlock();
+        ThreadBlock(const ThreadBlock&) = delete;
+        ThreadBlock& operator=(const ThreadBlock&) = delete;
+        
+        void apply_user_stack(std::uint64_t va);
     };  
 }

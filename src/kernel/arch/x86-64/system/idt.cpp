@@ -2,7 +2,6 @@
 #include "arch/x86-64/system/exceptions.hpp"
 #include "arch/x86-64/system/irq.hpp"
 #include "util/kernel_logger.hpp"
-#include "util/ansi.hpp"
 
 #include <cstdint>
 
@@ -14,7 +13,6 @@ IRQ	        INT
 8-15	    40–47            
 */
 
-using namespace Util::Ansi;
 namespace x86::System::Idt {
     constexpr std::array<Irq::IrqHandler, 32> x86_exception_hanlders = {
         x86_div_handler,
@@ -65,18 +63,17 @@ namespace x86::System::Idt {
     }
 
     void idt_init() {
+        Util::klog_init(Util::InitStatus::Starting, "idt", "installing interrupt gates and CPU exception handlers");
         for (std::uint32_t i {}; i < idt_table.size(); i++) {
             set_idt_entries(i, irq_stubs[i], 0, 0);
         }
         
-        Util::klog("%s%s[debug] default init exception stubs %s\n", BOLD, BLUE, RESET);
         for (std::uint32_t i {}; i < x86_exception_hanlders.size(); i++) {
             set_idt_entries(i, irq_stubs[i], 0, 0, 0xF);
             if (x86_exception_hanlders[i] != nullptr) {
                 Irq::register_exception_handler(i, x86_exception_hanlders[i]);
             }
         }
-        Util::klog("%s%s[debug] finished default init exception stubs%s\n", BOLD, BLUE, RESET);
     }
 
     void idtr_asm_load() {
@@ -85,6 +82,6 @@ namespace x86::System::Idt {
             .base = reinterpret_cast<std::uint64_t>(idt_table.data())
         };
         asm volatile("cli; lidt %0; sti" : : "m"(idtr));
-        Util::klog("idt: loaded successfully\n");
+        Util::klog_init(Util::InitStatus::Ready, "idt", "256 interrupt gates loaded");
     }
 }

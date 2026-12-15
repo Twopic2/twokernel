@@ -4,8 +4,10 @@
 #include "arch/x86-64/arch/sysv_syscalls.h"
 
 /*
-    ? Userspace side of the syscall table.
-    ? Numbers follow the Linux x86_64 table, same slots as Syscalls::init_syscalls() in the kernel.
+    ! UserSpace handler for syscalls
+
+    *Userspace side of the syscall table.
+    * Numbers follow the Linux x86_64 table, same slots as Syscalls::init_syscalls() in the kernel.
 */
 #define SYS_GETPID 39
 #define SYS_EXIT   60

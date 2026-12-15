@@ -38,6 +38,9 @@ syscall_hanlder:
 
     call do_syscall_64 
 
+    test %rax, %rax
+    jnz .Lresume_thread
+
     mov %rbp, %rsp
     pop %rbp
 
@@ -63,5 +66,30 @@ syscall_hanlder:
     popq %rsp
 
     sysretq
+
+.Lresume_thread:
+    /* Exit selected another thread. Restore its saved interrupt frame. */
+    mov %rax, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rbp
+    pop %rsi
+    pop %rdi
+    pop %rdx
+    pop %rcx
+    pop %rbx
+    pop %rax
+    testb $3, 16(%rsp)
+    jz 1f
+    swapgs
+1:
+    add $8, %rsp
+    iretq
 
 .section .note.GNU-stack

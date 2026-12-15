@@ -11,12 +11,14 @@ BUILD_TYPE="debug"
 CMAKE_TYPE="Debug"
 QEMU_FLAGS=()
 TRACE=OFF
+TESTS=OFF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --release)  BUILD_TYPE="release"; CMAKE_TYPE="Release" ;;
         --debug)    BUILD_TYPE="debug";   CMAKE_TYPE="Debug" ;;
         --trace)    TRACE=ON ;;
+        --tests)    TESTS=ON ;;
         # wait for a debugger to attach on port 1234
         --gdb)      QEMU_FLAGS+=(-s -S) ;;
         # log every interrupt/exception the CPU services to qemu.log
@@ -28,17 +30,24 @@ done
 
 PRESET="general-${BUILD_TYPE}-build"
 BUILD_DIR="build/${PRESET}"
+if [[ "$TESTS" == ON ]]; then
+    BUILD_DIR="${BUILD_DIR}-tests"
+    QEMU_FLAGS+=(-display none -monitor none -device isa-debug-exit,iobase=0xf4,iosize=0x04)
+else
+    QEMU_FLAGS+=(-no-shutdown)
+fi
 ISO="$BUILD_DIR/twokernel.iso"
 
 # CMakePresets.json defines both presets, so a missing tree is recoverable.
 if [[ ! -d "$BUILD_DIR" ]]; then
     echo "==> configuring $PRESET"
-    cmake --preset "$PRESET" -DTWOKERNEL_ENABLE_TRACE="$TRACE"
+    cmake --preset "$PRESET" -B "$BUILD_DIR" -DTWOKERNEL_ENABLE_TRACE="$TRACE" -DTWOKERNEL_RUN_TESTS="$TESTS"
 fi
 
-# Keep tracing opt-in even when this build directory last captured a trace.
-if ! grep -q "^TWOKERNEL_ENABLE_TRACE:BOOL=${TRACE}\$" "$BUILD_DIR/CMakeCache.txt"; then
-    cmake -S . -B "$BUILD_DIR" -DTWOKERNEL_ENABLE_TRACE="$TRACE"
+# Apply the selected modes even when reusing a CMake cache.
+if ! grep -q "^TWOKERNEL_ENABLE_TRACE:BOOL=${TRACE}\$" "$BUILD_DIR/CMakeCache.txt" ||
+   ! grep -q "^TWOKERNEL_RUN_TESTS:BOOL=${TESTS}\$" "$BUILD_DIR/CMakeCache.txt"; then
+    cmake -S . -B "$BUILD_DIR" -DTWOKERNEL_ENABLE_TRACE="$TRACE" -DTWOKERNEL_RUN_TESTS="$TESTS"
 fi
 
 # The directory name is only a convention -- confirm the cache really is
@@ -69,10 +78,19 @@ if [[ "$TRACE" == ON ]]; then
 fi
 
 echo "==> booting $BUILD_TYPE ($ISO)"
+qemu_status=0
 qemu-system-x86_64 \
     -cdrom "$ISO" \
     -m 256M \
     -serial stdio \
     -no-reboot \
-    -no-shutdown \
-    ${QEMU_FLAGS[@]+"${QEMU_FLAGS[@]}"}
+    ${QEMU_FLAGS[@]+"${QEMU_FLAGS[@]}"} || qemu_status=$?
+
+if [[ "$TESTS" == ON ]]; then
+    # A passing guest writes 0x10 to isa-debug-exit, reported by QEMU as 33.
+    if [[ "$qemu_status" -eq 33 ]]; then
+        exit 0
+    fi
+    exit 1
+fi
+exit "$qemu_status"

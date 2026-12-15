@@ -11,7 +11,6 @@ namespace Syscalls {
         const auto status = static_cast<int>(frame->arg0());
 
         auto proc = g_scheduler.get_current_process();
-        proc->remove_all_threads();
         proc->exit(status);
         
         return status;

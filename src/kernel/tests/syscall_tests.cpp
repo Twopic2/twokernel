@@ -4,6 +4,9 @@
 #include <arch/x86-64/proc/process.hpp>
 #include <arch/x86-64/proc/scheduler.hpp>
 #include <arch/x86-64/proc/thread.hpp>
+#include <memory/pmm.hpp>
+#include <memory/vmm.hpp>
+#include <util/irq_gaurd.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +27,8 @@ namespace Tests {
     namespace {
         using x86::Syscalls::SyscallFrame;
         namespace Sched = x86::Proc::Scheduler;
+        namespace Thread = x86::Proc::Thread;
+        namespace Vmm = Memory::Vmm;
 
         /* A free slot below MAX_SYSCALLS that the real table never fills. */
         constexpr std::uint64_t PROBE_SLOT = 400;
@@ -67,6 +72,54 @@ namespace Tests {
 
             ~CurrentThreadGuard() {
                 Sched::g_scheduler.curr_thread = prev;
+            }
+        };
+
+        struct ExitProcess {
+            Util::IrqRAIGaurd irq;
+            x86::Proc::Process::ProcessBlock process {"exit_test", true};
+            Thread::ThreadBlock thread {"exit_thread", &process, nullptr, nullptr};
+
+            ~ExitProcess() {
+                thread.exit();
+                auto& address_space = process.address_space;
+                if (const auto top = thread.user_address_top) {
+                    const auto base = *top - Thread::USER_STACK_SIZE;
+                    if (const auto pa = Vmm::user_va_to_pa(address_space.page_dir, base)) {
+                        Vmm::unmap(*address_space.page_dir.pml4, base, Thread::USER_STACK_SIZE);
+                        Memory::Pmm::free(*pa, Thread::USER_STACK_SIZE / Vmm::PAGE_SIZE);
+                    }
+                }
+                while (auto* region = address_space.vmem.pop_head()) {
+                    delete region;
+                }
+                Vmm::free_pagemap(address_space.page_dir);
+            }
+        };
+
+        struct ExitSchedule {
+            const Sched::Schedule previous = Sched::g_scheduler;
+            const Stats::Scheduling::ThreadStats saved_idle_stats = previous.idle_thread->profiling;
+            const std::uint64_t saved_idle_start = previous.idle_thread->exec_start_ms;
+            const std::uint64_t saved_cr3 = Vmm::read_cr3();
+            const std::uint64_t saved_rsp0 = x86::System::Gdt::tss.rsp0;
+            const std::uint64_t saved_syscall_rsp = Cpu::bsp_cpu.syscall_kernel_rsp;
+
+            explicit ExitSchedule(Thread::ThreadBlock& thread) {
+                auto& scheduler = Sched::g_scheduler;
+                scheduler.ready_threads.clear_all();
+                scheduler.waiting_queue.clear_all();
+                scheduler.task_switch_counter = 0;
+                scheduler.curr_thread = &thread;
+            }
+
+            ~ExitSchedule() {
+                Sched::g_scheduler = previous;
+                previous.idle_thread->profiling = saved_idle_stats;
+                previous.idle_thread->exec_start_ms = saved_idle_start;
+                Vmm::load_cr3(saved_cr3);
+                x86::System::Gdt::tss.rsp0 = saved_rsp0;
+                Cpu::bsp_cpu.syscall_kernel_rsp = saved_syscall_rsp;
             }
         };
     }
@@ -222,40 +275,26 @@ namespace Tests {
         }
     }
 
-    /*
-        exit() is destructive, so it runs against a throwaway process rather
-        than the live one. The ProcessBlock keeps its pagemap page -- there is
-        no process teardown yet, so the test leaks it deliberately.
-    */
-    TEST_CASE("exit parks the current process as a zombie", "[syscall]") {
-        x86::Proc::Process::ProcessBlock proc {"exit_test", true};
-        x86::Proc::Thread::ThreadBlock thread {};
-        proc.add_thread(&thread);
+    TEST_CASE("exit(-1) detaches the threads of a parented zombie", "[syscall]") {
+        ExitProcess fixture {};
+        auto& proc = fixture.process;
+        proc.parent = &Sched::g_kernel_process;
 
         REQUIRE(proc.status == x86::Proc::Process::ProcStats::Ready);
-        REQUIRE(proc.thread_size == 1);
+        REQUIRE(proc.user_thread_size == 1);
+        REQUIRE(proc.threads.size() == 1);
 
-        {
-            CurrentThreadGuard guard {&thread};
+        ExitSchedule scheduler {fixture.thread};
+        SyscallFrame frame {};
+        frame.rax = 60;
+        frame.rdi = static_cast<std::uint64_t>(-1);
 
-            SyscallFrame frame {};
-            frame.rax = 60;
-            frame.rdi = 42;
+        Syscalls::do_syscall_64(&frame);
 
-            Syscalls::do_syscall_64(&frame);
-
-            /* The status is echoed back, which is the only channel a user
-               program has for reporting results right now. */
-            CHECK(frame.rax == 42);
-        }
-
+        CHECK(frame.rax == static_cast<std::uint64_t>(-1));
         CHECK(proc.status == x86::Proc::Process::ProcStats::Zombie);
-
-        /* EXPECTED TO FAIL today: remove_all_threads() calls clear_all(),
-           which only nulls the deque's head and tail -- thread_size is never
-           decremented, so the count stays stale after every thread is gone. */
-        CHECK(proc.thread_size == 0);
-
-        thread.exit();
+        CHECK(proc.exit_status == -1);
+        CHECK(proc.threads.empty());
+        CHECK(Sched::g_scheduler.curr_thread == Sched::g_scheduler.idle_thread);
     }
 }

@@ -17,10 +17,10 @@ extern "C" void* _data_end[];
 
 namespace Memory::Vmm {
     void init() {
+        Util::klog_init(Util::InitStatus::Starting, "vmm", "creating kernel page tables and HHDM mappings");
         g_kernel_page_directory = new_pagemap();
         fill_kernel_entries(g_kernel_page_directory);
       
-//        Util::klog("Mapping Kernel Space\n");
         const auto* memmap = Limine::memmap.response;
 
         for (std::size_t i = 0; i < memmap->entry_count; i++) {
@@ -36,9 +36,6 @@ namespace Memory::Vmm {
                 map(*g_kernel_page_directory.pml4, entry->base, v_addr, entry->length,PRESENT | WRITEABLE | NX);
             }
         }
-        // Util::klog("Finished mapping Kernel's Virtual address\n");
-
-//        Util::klog("Started limine_executable_address_request Mapping\n");        
         map_limine_kernel_addr(reinterpret_cast<std::uint64_t>(_text_start),
                                reinterpret_cast<std::uint64_t>(_text_end),
                                PRESENT);
@@ -48,7 +45,6 @@ namespace Memory::Vmm {
         map_limine_kernel_addr(reinterpret_cast<std::uint64_t>(_data_start),
                                reinterpret_cast<std::uint64_t>(_data_end),
                                PRESENT | WRITEABLE | NX);
-       // Util::klog("Finished limine_executable_address_request Mapping\n");
 
         std::uint32_t lo, hi;
         asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(Cpu::MSREFER));
@@ -56,7 +52,8 @@ namespace Memory::Vmm {
         asm volatile("wrmsr" :: "c"(Cpu::MSREFER), "a"(lo), "d"(hi));
 
         load_cr3(g_kernel_page_directory.pml4_pa);
-        // Util::klog("VMM loaded CR3=0x%llx\n", kernel_space.pml4_pa);
+        Util::klog_init(Util::InitStatus::Ready, "vmm", "kernel mappings active; CR3=0x%llx, NX enabled",
+                       static_cast<unsigned long long>(g_kernel_page_directory.pml4_pa));
     }
 
     void reclaim_bootloader_ranges() {
@@ -110,10 +107,11 @@ namespace Memory::Vmm {
             std::size_t pt_entry   = (cur_va & (static_cast<std::uint64_t>(0x1ff) << 12)) >> 12;
 
             PageMap* pdpt = get_next_level(pagemap, pml4_entry, 0, false);
-            PageMap* pd   = get_next_level(*pdpt,   pdpt_entry, 0, false);
-            PageMap* pt   = get_next_level(*pd,     pd_entry,   0, false);
-
-            pt->entries[pt_entry] = 0;
+            PageMap* pd = pdpt ? get_next_level(*pdpt, pdpt_entry, 0, false) : nullptr;
+            PageMap* pt = pd ? get_next_level(*pd, pd_entry, 0, false) : nullptr;
+            if (pt) {
+                pt->entries[pt_entry] = 0;
+            }
         }   
     }
 
@@ -163,6 +161,38 @@ namespace Memory::Vmm {
         return (pt->entries[pt_entry] & PADDR_MASK) | (va & OFFMASK);
     }
 
+    std::optional<std::uint64_t> user_va_to_pa(const PageDirectory& space, std::uint64_t va) {
+        if (!space.pml4 || va >= USER_ADDR_END) {
+            return std::nullopt;
+        }
+
+        const auto hhdm = Limine::get_hhdm();
+        const PageMap* table = space.pml4;
+        constexpr auto required = PRESENT | USER;
+        constexpr unsigned table_shifts[] = {39, 30, 21};
+
+        for (const auto shift : table_shifts) {
+            const auto entry = table->entries[(va >> shift) & 0x1ff];
+            if ((entry & required) != required) {
+                return std::nullopt;
+            }
+            table = reinterpret_cast<const PageMap*>((entry & PADDR_MASK) + hhdm);
+        }
+
+        const auto entry = table->entries[(va >> 12) & 0x1ff];
+        if ((entry & required) != required) {
+            return std::nullopt;
+        }
+        return (entry & PADDR_MASK) | (va & OFFMASK);
+    }
+
+    std::optional<std::uint64_t> user_va_to_pa(void* va) {
+        Util::IrqRAIGaurd irq {};
+        const auto pa = read_cr3() & PADDR_MASK;
+        auto* pml4 = reinterpret_cast<PageMap*>(pa + Limine::get_hhdm());
+        return user_va_to_pa({pml4, pa}, reinterpret_cast<std::uintptr_t>(va));
+    }
+
     void fill_kernel_entries(struct PageDirectory& vaddr) {
         // Util::klog("kernel_space upper half vaddress init\n");        
         for (std::size_t i = 256; i < 512; i++) {
@@ -182,21 +212,18 @@ namespace Memory::Vmm {
     }
 
     void free_table(PageMap& table, std::size_t level) {
-        for (std::size_t i = 0; i <= 255; i++) {
+        if (level == 1) return;
+        const auto entries = level == 4 ? 256 : table.entries.size();
+        for (std::size_t i = 0; i < entries; ++i) {
             const std::uint64_t entry = table.entries[i];
-            
             if (!(entry & PRESENT)) {
                 continue;
             }
 
             const std::uint64_t pa = entry & PADDR_MASK;
-
-            if (level > 1) {
-                free_table(*reinterpret_cast<PageMap*>(pa + Limine::get_hhdm()), level - 1);
-            }
-
-            Pmm::free(pa, 1);
+            free_table(*reinterpret_cast<PageMap*>(pa + Limine::get_hhdm()), level - 1);
             table.entries[i] = 0;
+            Pmm::free(pa, 1);
         }
     }
 
@@ -204,7 +231,6 @@ namespace Memory::Vmm {
         if (space.pml4 == nullptr || space.pml4_pa == 0) {
             return;
         }
-
         free_table(*space.pml4);
         Pmm::free(space.pml4_pa, 1);
 

@@ -2,7 +2,6 @@
 #include "arch/x86-64/proc/process.hpp"
 #include "exe/elf.hpp"
 #include "libc/string.hpp"
-#include "memory/pmm.hpp"
 #include "memory/vmm.hpp"
 #include "util/align.hpp"
 #include <cstddef>
@@ -65,7 +64,7 @@ namespace Exe::Elf {
     
     // TODO make sure to add Process and VFS
     std::expected<LoadedElf, ElfLoadError> elf_load(void* data, std::size_t size, ProcessBlock* space) {
-        if (size < sizeof(Elf64_Header)) {
+        if (data == nullptr || space == nullptr || size < sizeof(Elf64_Header)) {
             return std::unexpected(ElfLoadError::Invalid);
         }
 
@@ -81,7 +80,8 @@ namespace Exe::Elf {
         }
 
         if (ehdr->e_phentsize < sizeof(Elf64_Phdr) ||
-            ehdr->e_phoff + static_cast<std::uint64_t>(ehdr->e_phnum) * ehdr->e_phentsize > size) {
+            ehdr->e_phoff > size ||
+            ehdr->e_phnum > (size - ehdr->e_phoff) / ehdr->e_phentsize) {
             return std::unexpected(ElfLoadError::Invalid);
         }
 
@@ -89,6 +89,8 @@ namespace Exe::Elf {
         bool base_found = false;
         std::uint64_t image_end {};
         std::uint64_t prev_page_end {};
+        std::uint64_t phdrs_addr {};
+        const auto phdrs_size = static_cast<std::uint64_t>(ehdr->e_phnum) * ehdr->e_phentsize;
         auto* bytes = reinterpret_cast<std::uint8_t*>(data);
 
         for (std::size_t i = 0; i < ehdr->e_phnum; i++) {
@@ -106,7 +108,12 @@ namespace Exe::Elf {
                 return std::unexpected(ElfLoadError::Invalid);
             }
 
+            if (phdr->p_memsz == 0) {
+                continue;
+            }
+
             if (phdr->p_vaddr < Memory::Vmm::PAGE_SIZE ||
+                phdr->p_vaddr >= Memory::Vmm::USER_ADDR_END ||
                 phdr->p_memsz > Memory::Vmm::USER_ADDR_END - phdr->p_vaddr) {
                 return std::unexpected(ElfLoadError::Invalid);
             }
@@ -127,20 +134,25 @@ namespace Exe::Elf {
             if (phdr->p_vaddr + phdr->p_memsz > image_end) {
                 image_end = phdr->p_vaddr + phdr->p_memsz;
             }
+
+            if (ehdr->e_phoff >= phdr->p_offset) {
+                const auto offset = ehdr->e_phoff - phdr->p_offset;
+                if (offset <= phdr->p_filesz && phdrs_size <= phdr->p_filesz - offset) {
+                    phdrs_addr = phdr->p_vaddr + offset;
+                }
+            }
         }
 
         if (!base_found || ehdr->e_entry < image_base || ehdr->e_entry >= image_end) {
             return std::unexpected(ElfLoadError::Invalid);
         }
 
+        auto& page_dir = space->address_space.page_dir;
+
         for (std::size_t i = 0; i < ehdr->e_phnum; i++) {
             auto phdr = reinterpret_cast<Elf64_Phdr*>(bytes + ehdr->e_phoff + i * ehdr->e_phentsize);
             
-            /* 
-                ! For statically linked ELF's, the most important segment type is the PT_LOAD type. 
-                ! These denote sections in the ELF file that must be loaded into memory.
-             */
-            if (phdr->p_type != ProgramType::Load) {
+            if (phdr->p_type != ProgramType::Load || phdr->p_memsz == 0) {
                 continue;
             }
 
@@ -157,27 +169,49 @@ namespace Exe::Elf {
             const std::uint64_t page_offset = phdr->p_vaddr % Memory::Vmm::PAGE_SIZE;
             const std::uint64_t aligned_base = phdr->p_vaddr - page_offset;
             const std::uint64_t aligned_size = Util::Align::align_up(phdr->p_memsz + page_offset, Memory::Vmm::PAGE_SIZE);
-            const std::uint64_t pages = aligned_size / Memory::Vmm::PAGE_SIZE;
+            const auto location = (phdr->p_flags & PF_X) ? Memory::AddrSpace::VmemLocFlag::CODE : Memory::AddrSpace::VmemLocFlag::DATA;
 
-            auto pa = Memory::Pmm::alloc(pages);
-            if (pa == 0) {
-                // TODO: unmap and free the segments already loaded
+            auto allocation = space->allocate(
+                location, 
+                reinterpret_cast<void*>(aligned_base), 
+                aligned_size, 
+                flags);
+            if (!allocation) {
                 return std::unexpected(ElfLoadError::NoMemory);
             }
 
-            // TODO: Add a proper mmap() syscall
-            Memory::Vmm::map(*space->address_space.page_dir.pml4, pa, aligned_base, aligned_size, flags);
-            auto* dst = reinterpret_cast<std::uint8_t*>(pa + Limine::get_hhdm());
+            const auto user_base = *allocation;
+            if (user_base != aligned_base) {
+                return std::unexpected(ElfLoadError::Invalid);
+            }
 
-            LibC::memset(dst, 0, aligned_size);
-            LibC::memcpy(dst + page_offset, bytes + phdr->p_offset, phdr->p_filesz);
+            for (std::uint64_t offset = 0; offset < aligned_size; offset += Memory::Vmm::PAGE_SIZE) {
+                const auto pa = Memory::Vmm::va_to_pa(page_dir, user_base + offset);
+                auto* dst = reinterpret_cast<void*>(pa + Limine::get_hhdm());
+                LibC::memset(dst, 0, Memory::Vmm::PAGE_SIZE);
+            }
+
+            std::uint64_t copied = 0;
+            while (copied < phdr->p_filesz) {
+                const auto user_addr = user_base + page_offset + copied;
+                const auto pa = Memory::Vmm::va_to_pa(page_dir, user_addr);
+                
+                auto* dst = reinterpret_cast<void*>(pa + Limine::get_hhdm());
+
+                const auto available = Memory::Vmm::PAGE_SIZE - user_addr % Memory::Vmm::PAGE_SIZE;
+                const auto remaining = phdr->p_filesz - copied;
+                const auto count = remaining < available ? remaining : available;
+
+                LibC::memcpy(dst, bytes + phdr->p_offset + copied, count);
+                copied += count;
+            }
         }
 
         return LoadedElf {
-            .entry = ehdr->e_entry,
+            .entry = reinterpret_cast<void (*)(void*)>(ehdr->e_entry),
             .base = image_base,
             .end = image_end,
-            .phdrs_addr = 0,
+            .phdrs_addr = phdrs_addr,
             .phdr_count = ehdr->e_phnum,
             .phdr_size = ehdr->e_phentsize,
         };

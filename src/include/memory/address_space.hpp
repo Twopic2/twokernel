@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arch/x86-64/proc/thread.hpp"
 #include "single_deque.hpp"
 #include "vmm.hpp"
 #include <cstdint>
@@ -7,8 +8,6 @@
 #include <string_view>
 
 /* 
-    * address spcae 
-
     *Close to how SerientyOs does things with AddressSpace.h handles
     * Stores the pagedirectory
 
@@ -21,39 +20,35 @@
 
     * This is meant to be a region list including User Heap, User Stack, Code, and Data
     
-    vmem → [Code] → [Data] → [User Heap] → [User Stack] → nullptr
+    * vmem → [Code] → [Data] → [User Heap] → [User Stack] → nullptr
 
     * If we need user stack memory with let's say call stack, we begin at 0x7FFFFFFFF000 and allocate downwards
-    * User stack should be around 1mb
-
 */
-using namespace Memory::Vmm;
 
-inline constexpr std::uint64_t USER_STACK_TOP = 0x7FFFFFFFF000;
-inline constexpr std::uint64_t USER_STACK_SIZE = 0x100000;
-inline constexpr std::uint64_t USER_STACK_BOTTOM = USER_STACK_TOP - USER_STACK_SIZE;
+using namespace Memory::Vmm;
+using namespace x86::Proc::Thread;
 
 inline constexpr std::uint64_t USER_ALLOC_BASE = 0x4000; 
+// ! Note: This isn't a good solution since there might be many user threads 
 inline constexpr std::uint64_t USER_HEAP_END = USER_STACK_TOP - USER_STACK_SIZE - Memory::Vmm::PAGE_SIZE;
-
+ 
 namespace Memory::AddrSpace {
-    enum class VmemLocation : std::uint8_t {
+    enum class VmemLocFlag : std::uint8_t {
         HEAP,
         STACK,
         CODE,
-        DATA        
+        DATA 
     };
-
-    inline VmemLocation calculate_vmem_space(const VmemLocation& vm_loc);
-
     struct VmRegion {
         std::uint64_t m_base;
         std::uint64_t m_length;
         std::uint64_t m_flags;
-        VmemLocation m_location;
+        VmemLocFlag m_location;
+        std::uint64_t m_physical {};
 
-        VmRegion(std::uint64_t base, std::uint64_t length, std::uint64_t flags) : 
-        m_base(base), m_length(length), m_flags(flags) {
+        VmRegion(VmemLocFlag flag, std::uint64_t base,
+            std::uint64_t length, std::uint64_t flags) :
+        m_base(base), m_length(length), m_flags(flags), m_location(flag) {
         }
 
         auto operator<=>(const VmRegion& other) const;
@@ -61,18 +56,23 @@ namespace Memory::AddrSpace {
         kstd::SingleNode hook; 
     };
 
+    // TODO Add userheap
     struct AddressSpace {
-            PageDirectory page_dir;
-            kstd::SingleDeque<VmRegion, &VmRegion::hook> vmem;
+        PageDirectory page_dir;
+        kstd::SingleDeque<VmRegion, &VmRegion::hook> vmem;
 
-            AddressSpace() {
-                page_dir = new_pagemap();
+        AddressSpace(bool user) {
+            page_dir = new_pagemap();
+
+            process_fill_kernel_entries(page_dir);
+            if (user) {
+                process_fill_user_entires(page_dir);
             }
+        }
 
-            AddressSpace(const AddressSpace&) = delete;
-            AddressSpace& operator=(const AddressSpace&) = delete;
+        bool include_new_vaddr_place(VmemLocFlag vmem_loc,
+            const uint64_t base, const std::uint64_t size, const std::uint64_t page_flags);
 
-            void allocate_user_heap(std::uint64_t size_kb);
-            std::uint64_t calculate_base_and_bound();
+        void cleanup_address();
     }; 
 }

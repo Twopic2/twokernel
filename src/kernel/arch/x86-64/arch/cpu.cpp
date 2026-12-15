@@ -1,7 +1,6 @@
 #include "arch/x86-64/arch/cpu.hpp"
 #include "sys/syscalls.hpp"
 #include "util/kernel_logger.hpp"
-#include "util/ansi.hpp"
 #include "arch/x86-64/system/gdt.hpp"
 
 /* 
@@ -18,6 +17,7 @@ using namespace Syscalls;
 namespace Cpu {
     // ? Credit to @RaidTheWeb
     void init_syscall() {
+        Util::klog_init(Util::InitStatus::Starting, "syscall", "configuring SYSCALL entry and MSRs");
         write_msr(MSRGSBASE, reinterpret_cast<std::uint64_t>(&bsp_cpu));
         write_msr(MSRKGSBASE, 0);
 
@@ -30,7 +30,7 @@ namespace Cpu {
         star |= static_cast<std::uint64_t>(0x10) << 48;
         write_msr(MSRSTAR, star);
 
-        Util::klog("syscall: STAR=0x%llx (syscall cs 0x%llx)\n",
+        Util::klog_info("syscall: STAR=0x%llx (syscall cs 0x%llx)",
                    star, (star >> 32) & 0xFFFF);
 
         write_msr(MSRCSTAR, 0);
@@ -39,7 +39,7 @@ namespace Cpu {
         write_msr(MSRLSTAR, entry);
         write_msr(MSRSFMASK, 0x700);
 
-        Util::klog("syscall: LSTAR=0x%llx SFMASK=0x%llx EFER.SCE=%u\n",
+        Util::klog_info("syscall: LSTAR=0x%llx SFMASK=0x%llx EFER.SCE=%u",
                    entry, read_msr(MSRSFMASK),
                    static_cast<unsigned>(read_msr(MSREFER) & 1));
 
@@ -48,11 +48,13 @@ namespace Cpu {
             Util::klog_panic("syscall: LSTAR readback mismatch\n");
         }
 
-        Util::klog("%s%ssyscall: entry configured%s\n", BOLD, GREEN, RESET);
+        Util::klog_init(Util::InitStatus::Ready, "syscall", "entry configured; LSTAR readback verified");
     }
 
     void init_cpu() {
+        Util::klog_init(Util::InitStatus::Starting, "cpu", "initializing bootstrap CPU and syscall dispatch");
         Syscalls::init_syscalls();
         bsp_cpu.syscall_kernel_rsp = x86::System::Gdt::tss.rsp0;
+        Util::klog_init(Util::InitStatus::Ready, "cpu", "bootstrap CPU state and syscall table initialized");
     }
 }

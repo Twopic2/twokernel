@@ -2,6 +2,7 @@
 #include <std/cstdint>
 
 #include <boot/boot.hpp>
+#include <util/kernel_logger.hpp>
 
 namespace {
     __attribute__((used, section(".limine_requests")))
@@ -27,6 +28,7 @@ namespace {
 
 void Limine::base_revision_check(){
     if (LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision) == false) {
+        Util::klog_init(Util::InitStatus::Failed, "boot", "unsupported Limine base revision");
         CxxRuntime::hcf();
     }
 }

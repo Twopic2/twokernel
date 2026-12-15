@@ -3,6 +3,7 @@
 #include <memory/pmm.hpp>
 #include <memory/vmm.hpp>
 #include <limine/requests.hpp>
+#include <util/irq_gaurd.hpp>
 
 namespace Tests {
     TEST_CASE("Pmm::alloc returns distinct non-zero pages", "[pmm]") {
@@ -274,12 +275,6 @@ namespace Tests {
     // outstanding: alloc() bumps it on success, free() drops it, and a free
     // that would take it below zero is a free with no matching alloc.
     //
-    // Nothing in pmm.cpp touches g_ref_alloc yet, so the REQUIREs below are
-    // load-bearing, not decoration: they abort each case before it performs
-    // the bad free. An unmatched free() today writes a node header into a
-    // region that is already on the list and links it to itself, which
-    // strands the rest of RAM behind a self-referencing head -- these cases
-    // must not run that for real until free() can turn it down.
     // -------------------------------------------------------------------
 
     TEST_CASE("alloc() and free() track the number of outstanding allocations", "[pmm]") {
@@ -302,28 +297,23 @@ namespace Tests {
     }
 
     TEST_CASE("free() with nothing outstanding is rejected", "[pmm]") {
-        const auto base = Memory::Pmm::g_ref_alloc;
-
-        std::uint64_t p = Memory::Pmm::alloc(1);
+        namespace Pmm = Memory::Pmm;
+        Util::IrqRAIGaurd irq {};
+        const auto p = Pmm::alloc(1);
         REQUIRE(p != 0);
-        REQUIRE(Memory::Pmm::g_ref_alloc == base + 1);
 
-        Memory::Pmm::free(p, 1);
-        REQUIRE(Memory::Pmm::g_ref_alloc == base);
+        // Boot has already allocated pages. Isolate the zero-count path
+        // without double-freeing a page in the live pool.
+        const auto count = Pmm::g_ref_alloc;
+        auto* const head = Pmm::freelist_head;
+        Pmm::g_ref_alloc = 0;
+        Pmm::free(p, 1);
+        CHECK(Pmm::g_ref_alloc == 0);
+        CHECK(Pmm::freelist_head == head);
 
-        // Second free of the same page: the count says there is nothing left
-        // to give back, so this has to be turned down.
-        Memory::Pmm::free(p, 1);
-        CHECK(Memory::Pmm::g_ref_alloc == base);
-
-        // And the page must appear in the pool once, not twice.
-        std::uint64_t first  = Memory::Pmm::alloc(1);
-        std::uint64_t second = Memory::Pmm::alloc(1);
-        CHECK(first == p);
-        CHECK(second != p);
-
-        Memory::Pmm::free(second, 1);
-        Memory::Pmm::free(first, 1);
+        Pmm::g_ref_alloc = count;
+        Pmm::freelist_head = head;
+        Pmm::free(p, 1);
     }
 
     TEST_CASE("free() of a null physical address is rejected", "[pmm]") {
@@ -331,9 +321,6 @@ namespace Tests {
 
         std::uint64_t p = Memory::Pmm::alloc(1);
         REQUIRE(p != 0);
-        // Same guard as above, and this one is not theoretical: free(0, 1)
-        // against the current code writes a node header at HHDM + 0, which
-        // is not mapped, and the case dies in a #PF instead of failing.
         REQUIRE(Memory::Pmm::g_ref_alloc == base + 1);
 
         // 0 is the allocator's own out-of-memory sentinel, so a caller that
@@ -351,9 +338,6 @@ namespace Tests {
         Memory::Pmm::free(q, 1);
     }
 
-    // count == 0 matches the head unconditionally (num_pages >= 0), unlinks
-    // it, then pushes the identical region straight back -- so the caller
-    // gets a page that is still on the freelist and will be handed out again.
     TEST_CASE("a zero-page request allocates nothing", "[pmm]") {
         std::uint64_t zero = Memory::Pmm::alloc(0);
         CHECK(zero == 0);

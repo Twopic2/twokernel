@@ -3,14 +3,18 @@
 #include "sys/syscalls.hpp"
 
 namespace Syscalls {
-    extern "C" void do_syscall_64(x86::Syscalls::SyscallFrame* frame) {
+    extern "C" x86::ArchIrq::IrqFrame* do_syscall_64(x86::Syscalls::SyscallFrame* frame) {
+        auto& scheduler = x86::Proc::Scheduler::g_scheduler;
+        scheduler.reclaim_exited_stack();
         auto syscall_num = frame->num();
 
-        if (syscall_num >= MAX_SYSCALLS) {
-            return;
+        if (syscall_num >= MAX_SYSCALLS || !global_syscall[syscall_num]) {
+            return nullptr;
         }
 
+        const auto* previous = scheduler.curr_thread;
         *frame->ret() = global_syscall[syscall_num](frame);
+        return scheduler.curr_thread != previous ? &scheduler.curr_thread->registers : nullptr;
     }
 
     // TODO: stubs until user memory mapping lands

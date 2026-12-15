@@ -70,7 +70,15 @@ https://codeberg.org/Limine/limine-cxx-template/src/branch/trunk/limine.conf
         - [?] Makes it so that process has an allocate function 
         - [?] Set up regions for where the start/end of the VM region are
         - [?] Set up where user threads points to the user vaddr rather than kernel
+        - [ ] Set up process file descriptors (0, 1, 2)
+        - [ ] Make an Init process
 - [x] PS/2 keyboard input connected to the framebuffer TTY
+
+### 06 - Impl User Programs
+- [ ] Set up some user programs like ls, cat, echo
+- [ ] Set up User Shell 
+- [ ] Set up User syscalls: Fork, exec, wait
+
 
 ## 07 — IPC
 - [ ] Pipes or message ports

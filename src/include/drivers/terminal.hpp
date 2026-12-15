@@ -16,7 +16,7 @@ namespace Drivers::Terminal {
         inline constexpr char prompt[] = "TwoOs> ";
 
         inline void welcome() {
-            Util::klog("\x1b[2J\x1b[H\n\x1b[1;36m"
+            Util::klog("\n\x1b[1;36m"
                        "  ##### #   #  ###  #   # ##### ####  #   # ##### #\n"
                        "    #   #   # #   # #  #  #     #   # ##  # #     #\n"
                        "    #   # # # #   # ###   ####  ####  # # # ####  #\n"

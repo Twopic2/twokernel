@@ -136,6 +136,7 @@ set(KERNEL_SOURCES
     src/kernel/memory/vmm.cpp
     src/kernel/tests/pmm_tests.cpp
     src/kernel/tests/vmm_tests.cpp
+    src/kernel/tests/vma_tests.cpp
     src/kernel/tests/heap_tests.cpp
     src/kernel/tests/irq_tests.cpp
     src/kernel/tests/schedule_tests.cpp
@@ -145,6 +146,7 @@ set(KERNEL_SOURCES
     src/kernel/tests/elf_tests.cpp
     src/kernel/tests/syscall_tests.cpp
     src/kernel/tests/spinlock_tests.cpp
+    src/kernel/tests/lock_tests.cpp
     src/kernel/arch/x86-64/dev/keyboard.cpp
     src/kernel/drivers/pit.cpp
     src/kernel/drivers/ps2.cpp
@@ -172,9 +174,14 @@ add_executable(twokernel.elf ${KERNEL_SOURCES} ${FLANTERM_SOURCES} ${LIBC_SOURCE
     src/include/arch/x86-64/arch/arch_syscalls.hpp
     src/include/memory/address_space.hpp
     src/kernel/memory/address_space.cpp
-    src/kernel/memory/heap.cpp)
+    src/kernel/memory/heap.cpp
+    src/include/arch/x86-64/dev/dev/tty.hpp)
 
 option(TWOKERNEL_ENABLE_TRACE "Record memory and scheduling traces for Perfetto" OFF)
+option(TWOKERNEL_RUN_TESTS "Run all kernel tests at boot" OFF)
+if(TWOKERNEL_RUN_TESTS)
+    target_compile_definitions(twokernel.elf PRIVATE TWOKERNEL_RUN_TESTS)
+endif()
 if(TWOKERNEL_ENABLE_TRACE)
     target_compile_definitions(twokernel.elf PRIVATE TWOKERNEL_ENABLE_TRACE)
 endif()

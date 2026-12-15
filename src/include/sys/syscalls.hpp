@@ -24,7 +24,8 @@
 
 namespace Syscalls {
     extern "C" void syscall_hanlder();
-    extern "C" void do_syscall_64(x86::Syscalls::SyscallFrame* frame);
+    // Exit supplies a successor frame for iretq. Other syscalls use sysretq.
+    extern "C" x86::ArchIrq::IrqFrame* do_syscall_64(x86::Syscalls::SyscallFrame* frame);
 
     inline constexpr auto MAX_SYSCALLS = 512;
 

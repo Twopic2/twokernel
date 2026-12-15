@@ -4,7 +4,9 @@
 #include <arch/x86-64/proc/thread.hpp>
 #include <arch/x86-64/proc/process.hpp>
 #include <arch/x86-64/system/gdt.hpp>
+#include <arch/x86-64/system/irq.hpp>
 #include <drivers/pit.hpp>
+#include <util/irq_gaurd.hpp>
 #include <cstdint>
 #include <initializer_list>
 
@@ -16,66 +18,58 @@ namespace Tests {
     void thread_b(void*) { for (;;) { Util::klog("B"); asm volatile("hlt"); } }
 
     void add_init_thread() {
-        static Thread::ThreadBlock ta {};
-        static Thread::ThreadBlock tb {};
+        static Thread::ThreadBlock ta {"A", &g_kernel_process, thread_a, nullptr};
+        static Thread::ThreadBlock tb {"B", &g_kernel_process, thread_b, nullptr};
 
         g_scheduler.add_ready_threads(&ta);
         g_scheduler.add_ready_threads(&tb);
     }
 
     namespace {
-        // idle_thread is one real, permanently-shared object now (no more
-        // per-TU copies once global_idle lost `static`) -- any test that
-        // ticks or switches through it mutates its saved registers/
-        // runtime accounting/state for real (pit_irq_handler overwrites registers
-        // wholesale), and none of that was ever undone. It silently leaked
-        // into every test that ran afterward. Capture it clean once, before
-        // any test has touched it, and restore from that snapshot every time.
-        Thread::ThreadBlock& idle_pristine_snapshot() {
-            static Thread::ThreadBlock snapshot = *g_scheduler.idle_thread;
-            return snapshot;
-        }
-
-        void reset_sched() {
-            g_scheduler.ready_threads.clear_all();
-            g_scheduler.waiting_queue.clear_all();
-            g_scheduler.curr_thread          = nullptr;
-            g_scheduler.task_switch_counter  = 0;
-
-            g_scheduler.disable_counter      = 0;
-            g_scheduler.task_switch_postponed = false;
-            g_scheduler.time_quantum_past     = false;
-
-            *g_scheduler.idle_thread = idle_pristine_snapshot();
-        }
-
-        // Every add_ready_threads()/switch_task() crossing leaves CR3 pointing
-        // at some process's PML4, so remember the kernel address space on the
-        // way in and hand it back on the way out. RAII so a failing REQUIRE
-        // (which returns early) still restores CR3 and resets the scheduler.
+        // Synthetic ticks can enable interrupts as they unlock the scheduler.
+        // Mask hardware IRQs until every temporary thread is out of the queues.
         struct SchedFixture {
-            std::uint64_t kernel_cr3 = Memory::Vmm::read_cr3();
-            // The scheduler reads wall time now, so a test that winds the PIT
-            // forward would otherwise leak that clock into every later test.
-            std::uint64_t saved_clocks = Drivers::Pit::pit_clocks;
-            std::uint64_t saved_tick   = Drivers::Pit::tick;
-            std::uint64_t saved_seconds = Drivers::Pit::seconds;
-            std::uint64_t saved_milliseconds = Drivers::Pit::milli_seconds;
-            std::uint64_t saved_rsp0 = x86::System::Gdt::tss.rsp0;
-            std::uint64_t saved_syscall_rsp = Cpu::bsp_cpu.syscall_kernel_rsp;
+            Util::IrqRAIGaurd irq;
+            const std::uint8_t pic_mask = x86::IO::inb(x86::System::Irq::Pic::MASTER_DATA);
+            const Schedule previous = g_scheduler;
+            const x86::ArchIrq::IrqFrame saved_idle_frame = g_scheduler.idle_thread->registers;
+            const Stats::Scheduling::ThreadStats saved_idle_stats = g_scheduler.idle_thread->profiling;
+            const std::uint64_t saved_idle_start = g_scheduler.idle_thread->exec_start_ms;
+            const std::uint64_t saved_idle_runtime = g_scheduler.idle_thread->total_runtime_ms;
+            const std::uint64_t cr3 = Memory::Vmm::read_cr3();
+            const std::uint64_t saved_clocks = Drivers::Pit::pit_clocks;
+            const std::uint64_t saved_tick = Drivers::Pit::tick;
+            const std::uint64_t saved_seconds = Drivers::Pit::seconds;
+            const std::uint64_t saved_milliseconds = Drivers::Pit::milli_seconds;
+            const std::uint64_t saved_rsp0 = x86::System::Gdt::tss.rsp0;
+            const std::uint64_t saved_syscall_rsp = Cpu::bsp_cpu.syscall_kernel_rsp;
 
             SchedFixture() {
-                reset_sched();
+                x86::IO::outb(x86::System::Irq::Pic::MASTER_DATA, 0xff);
+                g_scheduler.ready_threads.clear_all();
+                g_scheduler.waiting_queue.clear_all();
+                g_scheduler.curr_thread = nullptr;
+                g_scheduler.task_switch_counter = 0;
+                g_scheduler.disable_counter = 0;
+                g_scheduler.task_switch_postponed = false;
+                g_scheduler.time_quantum_past = false;
             }
+
             ~SchedFixture() {
-                reset_sched();
-                Memory::Vmm::load_cr3(kernel_cr3);
+                Cpu::cli();
+                g_scheduler = previous;
+                g_scheduler.idle_thread->registers = saved_idle_frame;
+                g_scheduler.idle_thread->profiling = saved_idle_stats;
+                g_scheduler.idle_thread->exec_start_ms = saved_idle_start;
+                g_scheduler.idle_thread->total_runtime_ms = saved_idle_runtime;
+                Memory::Vmm::load_cr3(cr3);
                 Drivers::Pit::pit_clocks = saved_clocks;
-                Drivers::Pit::tick       = saved_tick;
+                Drivers::Pit::tick = saved_tick;
                 Drivers::Pit::seconds = saved_seconds;
                 Drivers::Pit::milli_seconds = saved_milliseconds;
                 x86::System::Gdt::tss.rsp0 = saved_rsp0;
                 Cpu::bsp_cpu.syscall_kernel_rsp = saved_syscall_rsp;
+                x86::IO::outb(x86::System::Irq::Pic::MASTER_DATA, pic_mask);
             }
         };
 
@@ -146,8 +140,9 @@ namespace Tests {
     }
 
     TEST_CASE("a thread acquires its own kernel stack", "[scheduler]") {
-        Thread::ThreadBlock t0 {};
-        Thread::ThreadBlock t1 {};
+        Process::ProcessBlock kproc {};
+        Thread::ThreadBlock t0 {"t0", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock t1 {"t1", &kproc, thread_b, nullptr};
 
         // stack base (kernel_stack) sits below its top (rsp0)
         CHECK(t0.kernel_stack != t0.rsp0);
@@ -160,8 +155,9 @@ namespace Tests {
 
     TEST_CASE("kernel thread entry has an aligned stack and receives its argument", "[scheduler][thread-start]") {
         SchedFixture fixture {};
+        Process::ProcessBlock kproc {};
         int argument = 42;
-        Thread::ThreadBlock thread {"probe", &g_kernel_process, thread_a, &argument};
+        Thread::ThreadBlock thread {"probe", &kproc, thread_a, &argument};
         CHECK(thread.registers.rsp % 16 == 8);
         CHECK(thread.registers.rsp == reinterpret_cast<std::uintptr_t>(thread.rsp0) - 8);
         CHECK(thread.registers.rdi == reinterpret_cast<std::uintptr_t>(&argument));
@@ -174,7 +170,8 @@ namespace Tests {
         Schedule scheduler {g_scheduler.idle_thread};
         REQUIRE(scheduler.curr_thread == scheduler.idle_thread);
 
-        Thread::ThreadBlock thread {"probe", &g_kernel_process, thread_a, nullptr};
+        Process::ProcessBlock kproc {};
+        Thread::ThreadBlock thread {"probe", &kproc, thread_a, nullptr};
         const auto entry = thread.registers;
         scheduler.add_ready_threads(&thread);
         CHECK(scheduler.curr_thread == scheduler.idle_thread);
@@ -197,7 +194,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         REQUIRE(g_scheduler.curr_thread == nullptr);
 
@@ -212,9 +209,9 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
-        Thread::ThreadBlock c {}; c.m_name = "c"; c.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock c {"c", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&a);
         g_scheduler.add_ready_threads(&b);
@@ -242,7 +239,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&a);
         g_scheduler.schedule();
@@ -267,8 +264,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&a);
         g_scheduler.add_ready_threads(&b);
@@ -289,8 +286,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
 
         a.update_scheduled_time(3);
         start_round_robin(a, {&b});
@@ -304,9 +301,9 @@ namespace Tests {
     TEST_CASE("mixed budgets A=6 B=120 C=70 rotate and preserve B's remainder", "[scheduler]") {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
-        Thread::ThreadBlock a {}; a.m_name = "A"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "B"; b.m_process = &kproc;
-        Thread::ThreadBlock c {}; c.m_name = "C"; c.m_process = &kproc;
+        Thread::ThreadBlock a {"A", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"B", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock c {"C", &kproc, thread_a, nullptr};
 
         a.update_scheduled_time(6);
         b.update_scheduled_time(120);
@@ -349,9 +346,9 @@ namespace Tests {
     TEST_CASE("mixed budgets split a 250 ms thread across multiple round-robin turns", "[scheduler]") {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
-        Thread::ThreadBlock a {}; a.m_name = "A"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "B"; b.m_process = &kproc;
-        Thread::ThreadBlock c {}; c.m_name = "C"; c.m_process = &kproc;
+        Thread::ThreadBlock a {"A", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"B", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock c {"C", &kproc, thread_a, nullptr};
 
         a.update_scheduled_time(6);
         b.update_scheduled_time(70);
@@ -400,8 +397,8 @@ namespace Tests {
         for (const auto& test : budgets) {
             SchedFixture fixture {};
             Process::ProcessBlock kproc {};
-            Thread::ThreadBlock a {}; a.m_name = "A"; a.m_process = &kproc;
-            Thread::ThreadBlock b {}; b.m_name = "B"; b.m_process = &kproc;
+            Thread::ThreadBlock a {"A", &kproc, thread_a, nullptr};
+            Thread::ThreadBlock b {"B", &kproc, thread_a, nullptr};
 
             const auto budget = test.ms;
             a.update_scheduled_time(budget);
@@ -422,8 +419,8 @@ namespace Tests {
     TEST_CASE("yield resets the remainder of a quantum-preempted thread", "[scheduler]") {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
-        Thread::ThreadBlock a {}; a.m_name = "A"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "B"; b.m_process = &kproc;
+        Thread::ThreadBlock a {"A", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"B", &kproc, thread_a, nullptr};
 
         b.update_scheduled_time(120);
         start_round_robin(b, {&a});
@@ -447,8 +444,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
 
         // b waits, so its context lives in its TCB; a runs, so its live
         // context lives in the frame (the handler reads it from there).
@@ -481,8 +478,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&a);
         g_scheduler.add_ready_threads(&b);
@@ -504,8 +501,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
@@ -531,7 +528,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
@@ -548,7 +545,7 @@ namespace Tests {
 
         Drivers::Pit::tick = 2000;                         // now() == 2000ms
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
 
@@ -570,7 +567,7 @@ namespace Tests {
 
         Drivers::Pit::tick = 0;                            // now() == 0
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
 
@@ -586,8 +583,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock runner  {}; runner.m_name  = "runner";  runner.m_process  = &kproc;
-        Thread::ThreadBlock sleeper {}; sleeper.m_name = "sleeper"; sleeper.m_process = &kproc;
+        Thread::ThreadBlock runner {"runner", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock sleeper {"sleeper", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&runner);            // curr = runner
 
@@ -611,10 +608,10 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock runner {}; runner.m_name = "runner"; runner.m_process = &kproc;
-        Thread::ThreadBlock s0 {}; s0.m_name = "s0"; s0.m_process = &kproc;
-        Thread::ThreadBlock s1 {}; s1.m_name = "s1"; s1.m_process = &kproc;
-        Thread::ThreadBlock s2 {}; s2.m_name = "s2"; s2.m_process = &kproc;
+        Thread::ThreadBlock runner {"runner", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock s0 {"s0", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock s1 {"s1", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock s2 {"s2", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&runner);
 
@@ -648,9 +645,9 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock runner {}; runner.m_name = "runner"; runner.m_process = &kproc;
-        Thread::ThreadBlock early {}; early.m_name = "early"; early.m_process = &kproc;
-        Thread::ThreadBlock late  {}; late.m_name  = "late";  late.m_process  = &kproc;
+        Thread::ThreadBlock runner {"runner", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock early {"early", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock late {"late", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&runner);
 
@@ -690,9 +687,9 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock runner {}; runner.m_name = "runner"; runner.m_process = &kproc;
-        Thread::ThreadBlock slow {}; slow.m_name = "slow"; slow.m_process = &kproc;
-        Thread::ThreadBlock fast {}; fast.m_name = "fast"; fast.m_process = &kproc;
+        Thread::ThreadBlock runner {"runner", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock slow {"slow", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock fast {"fast", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&runner);
 
@@ -721,9 +718,9 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
-        Thread::ThreadBlock b {}; b.m_name = "b"; b.m_process = &kproc;
-        Thread::ThreadBlock sleeper {}; sleeper.m_name = "sleeper"; sleeper.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock b {"b", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock sleeper {"sleeper", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&a);
         g_scheduler.add_ready_threads(&b);
@@ -760,8 +757,8 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock runner  {}; runner.m_name  = "runner";  runner.m_process  = &kproc;
-        Thread::ThreadBlock blocked {}; blocked.m_name = "blocked"; blocked.m_process = &kproc;
+        Thread::ThreadBlock runner {"runner", &kproc, thread_a, nullptr};
+        Thread::ThreadBlock blocked {"blocked", &kproc, thread_a, nullptr};
 
         g_scheduler.add_ready_threads(&runner);
 
@@ -789,10 +786,8 @@ namespace Tests {
         Process::ProcessBlock pa {};
         Process::ProcessBlock pb {};
 
-        Thread::ThreadBlock ta {}; ta.m_name = "A/threadA";
-        Thread::ThreadBlock tb {}; tb.m_name = "B/threadB";
-        pa.add_thread(&ta);                 // ta.m_process = &pa
-        pb.add_thread(&tb);                 // tb.m_process = &pb
+        Thread::ThreadBlock ta {"A/threadA", &pa, thread_a, nullptr};
+        Thread::ThreadBlock tb {"B/threadB", &pb, thread_b, nullptr};
 
         REQUIRE(ta.m_process == &pa && tb.m_process == &pb);
         REQUIRE(pa.address_space.page_dir.pml4_pa != pb.address_space.page_dir.pml4_pa);
@@ -824,10 +819,8 @@ namespace Tests {
         Process::ProcessBlock pa {};
         Process::ProcessBlock pb {};
 
-        Thread::ThreadBlock ta {}; ta.m_name = "A/threadA";
-        Thread::ThreadBlock tb {}; tb.m_name = "B/threadB";
-        pa.add_thread(&ta);
-        pb.add_thread(&tb);
+        Thread::ThreadBlock ta {"A/threadA", &pa, thread_a, nullptr};
+        Thread::ThreadBlock tb {"B/threadB", &pb, thread_b, nullptr};
 
         g_scheduler.add_ready_threads(&ta);   // curr = ta, CR3 <- process A
         g_scheduler.add_ready_threads(&tb);
@@ -865,7 +858,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
@@ -883,7 +876,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
@@ -903,7 +896,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
@@ -924,7 +917,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; a.m_name = "a"; a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;
@@ -945,9 +938,7 @@ namespace Tests {
         SchedFixture fixture {};
         Process::ProcessBlock kproc {};
 
-        Thread::ThreadBlock a {}; 
-        a.m_name = "a"; 
-        a.m_process = &kproc;
+        Thread::ThreadBlock a {"a", &kproc, thread_a, nullptr};
 
         g_scheduler.curr_thread = &a;
         a.state = Thread::ThreadState::Running;

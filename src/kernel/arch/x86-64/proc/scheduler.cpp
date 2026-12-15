@@ -14,16 +14,6 @@
 #include "stats/trace.hpp"
 
 /* 
-    ? Notes: 
-
-    ! Most schedulers are premetive Round robin rather than non-premetive such as SJF which causes stravation on dependent resources
-
- ?   Response time — time from arrival until the job first gets the CPU:
-?    Response Time = First Run Time - Arrival Time
-
-    ? Waiting time — total time spent in the ready queue (not running, not blocked):
-    ? Waiting Time = Turnaround Time - Burst Time
-
     * Linux 3.9 man pages states that the default time quantum is around 100
 
     * 10-9-2026 update
@@ -147,6 +137,22 @@ namespace x86::Proc::Scheduler {
         switch_task(next_thread);
     }
 
+    void Schedule::remove_dead_process_threads(Process::ProcessBlock& process) {
+        Util::IrqRAIGaurd irq;
+        for (auto& thread : waiting_queue) {
+            if (thread.m_process == &process) waiting_queue.remove(&thread);
+        }
+        for (auto& thread : ready_threads) {
+            if (thread.m_process == &process) ready_threads.remove(&thread);
+        }
+        if (curr_thread && curr_thread->m_process == &process) {
+            if (task_switch_counter) Util::klog_panic("cannot exit with scheduling disabled\n");
+            curr_thread->state = Thread::ThreadState::Dead;
+            time_quantum_past = false;
+            schedule();
+        }
+    }
+
     void Schedule::switch_task(Thread::ThreadBlock* next_thread) {
         const auto now = Stats::Trace::timestamp_us();
         if (curr_thread != next_thread) {
@@ -162,12 +168,6 @@ namespace x86::Proc::Scheduler {
         if (curr_thread == next_thread) {
             // Continuing on the same thread is not a context switch or queue wait.
             curr_thread->profiling.waiting = false;
-        }
-
-        if (next_thread == idle_thread) {
-            curr_thread = next_thread;
-            curr_thread->exec_start_ms = Drivers::Pit::get_time_milliseconds();
-            return;
         }
 
         System::Gdt::tss.rsp0 = reinterpret_cast<std::uint64_t>(next_thread->rsp0);
